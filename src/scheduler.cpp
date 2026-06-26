@@ -1,372 +1,660 @@
 #include "scheduler.h"
- 
+
 #include <algorithm>
-#include <climits>
+#include <cmath>
 #include <stdexcept>
- 
+#include <string>
+
 using namespace std;
- 
+using namespace std::chrono;
+
 // ════════════════════════════════════════════════
 //  ServerTimeline
 // ════════════════════════════════════════════════
- 
-ServerTimeline::ServerTimeline(const ServerSpec& spec) : spec_(spec) {
-    // 时间点 0：初始资源全部可用（差分起点）
-    delta_[0].gpu    = spec_.gpu_count;
-    delta_[0].cpu    = spec_.cpu_cores;
+
+ServerTimeline::ServerTimeline(const ServerSpec& spec) : spec_(spec) { clear(); }
+
+void ServerTimeline::clear() {
+    delta_.clear();
+    delta_[0].gpu = spec_.gpu_count;
+    delta_[0].cpu = spec_.cpu_cores;
     delta_[0].memory = spec_.memory;
 }
- 
-// 在时间点 t 的累计可用资源（前缀和，扫描所有 <= t 的差分事件）
+
 ResourceSnapshot ServerTimeline::snapshotAt(long long t) const {
     ResourceSnapshot res;
     for (auto it = delta_.begin(); it != delta_.end() && it->first <= t; ++it) {
-        res.gpu    += it->second.gpu;
-        res.cpu    += it->second.cpu;
+        res.gpu += it->second.gpu;
+        res.cpu += it->second.cpu;
         res.memory += it->second.memory;
     }
     return res;
 }
- 
+
 ResourceSnapshot ServerTimeline::queryMin(long long t_start, int duration) const {
-    // 区间 [t_start, t_start+duration-1] 内资源的最小值
-    // 只需在差分事件发生的时间点检查（事件间资源不变）
-    ResourceSnapshot minRes;
-    minRes.gpu    = spec_.gpu_count;
-    minRes.cpu    = spec_.cpu_cores;
-    minRes.memory = spec_.memory;
- 
+    ResourceSnapshot minRes{spec_.gpu_count, spec_.cpu_cores, spec_.memory};
     long long t_end = t_start + duration - 1;
- 
-    // 找到第一个 >= t_start 的迭代器
-    auto it = delta_.lower_bound(t_start);
-    // 也需要 t_start 之前最后一次事件后的状态（前缀和到 t_start-1）
     ResourceSnapshot cur = snapshotAt(t_start);
- 
-    // cur 就是 t_start 时刻的可用资源
-    minRes.gpu    = min(minRes.gpu,    cur.gpu);
-    minRes.cpu    = min(minRes.cpu,    cur.cpu);
+    minRes.gpu = min(minRes.gpu, cur.gpu);
+    minRes.cpu = min(minRes.cpu, cur.cpu);
     minRes.memory = min(minRes.memory, cur.memory);
-    
- 
-    // 遍历区间内的所有差分事件点
-    for (; it != delta_.end() && it->first <= t_end; ++it) {
-        cur.gpu    += it->second.gpu;
-        cur.cpu    += it->second.cpu;
+    for (auto it = delta_.lower_bound(t_start); it != delta_.end() && it->first <= t_end; ++it) {
+        cur.gpu += it->second.gpu;
+        cur.cpu += it->second.cpu;
         cur.memory += it->second.memory;
-        minRes.gpu    = min(minRes.gpu,    cur.gpu);
-        minRes.cpu    = min(minRes.cpu,    cur.cpu);
+        minRes.gpu = min(minRes.gpu, cur.gpu);
+        minRes.cpu = min(minRes.cpu, cur.cpu);
         minRes.memory = min(minRes.memory, cur.memory);
     }
- 
     return minRes;
 }
- 
+
 void ServerTimeline::reserve(long long t_start, int duration, int gpu, int cpu, int mem) {
-    // 区间开始：扣除资源
-    delta_[t_start].gpu    -= gpu;
-    delta_[t_start].cpu    -= cpu;
+    delta_[t_start].gpu -= gpu;
+    delta_[t_start].cpu -= cpu;
     delta_[t_start].memory -= mem;
-    // 区间结束：归还资源
     long long t_end = t_start + duration;
-    delta_[t_end].gpu    += gpu;
-    delta_[t_end].cpu    += cpu;
+    delta_[t_end].gpu += gpu;
+    delta_[t_end].cpu += cpu;
     delta_[t_end].memory += mem;
 }
- 
-void ServerTimeline::release(long long t_start, int duration, int gpu, int cpu, int mem) {
-    // reserve 的逆操作（理论上不需要单独调用，时间线自动到期归还）
+
+void ServerTimeline::unreserve(long long t_start, int duration, int gpu, int cpu, int mem) {
     reserve(t_start, duration, -gpu, -cpu, -mem);
 }
- 
+
 long long ServerTimeline::findEarliestStart(long long earliest, int duration,
-                                              int gpu, int cpu, int mem) const {
-    // 收集所有候选时间点：earliest 本身，以及所有 >= earliest 的差分事件时间点
-    // 在每个候选点检查 queryMin 是否满足需求
+                                            int gpu, int cpu, int mem) const {
     vector<long long> candidates;
     candidates.push_back(earliest);
-    for (auto& [t, _] : delta_) {
+    for (const auto& [t, _] : delta_) {
         if (t >= earliest) candidates.push_back(t);
     }
     sort(candidates.begin(), candidates.end());
     candidates.erase(unique(candidates.begin(), candidates.end()), candidates.end());
- 
     for (long long t : candidates) {
         ResourceSnapshot avail = queryMin(t, duration);
-        if (avail.gpu >= gpu && avail.cpu >= cpu && avail.memory >= mem) {
-            return t;
-        }
+        if (avail.gpu >= gpu && avail.cpu >= cpu && avail.memory >= mem) return t;
     }
-    // 理论上不会到这里（输入保证可行解存在）
     return LLONG_MAX;
 }
- 
+
+// ════════════════════════════════════════════════
+//  ScheduleMetrics / evaluateSchedule
+// ════════════════════════════════════════════════
+
+double ScheduleMetrics::combinedScore() const {
+    constexpr double W_WAIT = 1.0 / 7.1e9;
+    constexpr double W_MEM  = 1.0 / 10000.0;
+    constexpr double W_FIN  = 1.0 / 300000.0;
+    return E_wait * W_WAIT + E_memory * W_MEM + E_finish * W_FIN;
+}
+
+ScheduleMetrics evaluateSchedule(
+    const vector<ServerSpec>& servers,
+    const vector<Job>& jobs,
+    const unordered_map<int, ScheduleRecord>& schedule) {
+    ScheduleMetrics result;
+    const int N = (int)jobs.size();
+    if ((int)schedule.size() != N) return result;
+
+    map<int, ServerSpec> server_map;
+    for (const auto& s : servers) server_map[s.server_id] = s;
+    map<int, Job> job_map;
+    for (const auto& j : jobs) job_map[j.job_id] = j;
+
+    long long H = 0;
+    vector<tuple<long long, string, int>> events;
+
+    for (const auto& j : jobs) {
+        if (!schedule.count(j.job_id)) return result;
+        const ScheduleRecord& rec = schedule.at(j.job_id);
+        const Job& in = job_map[j.job_id];
+        if (!server_map.count(rec.server_id)) return result;
+        const ServerSpec& srv = server_map[rec.server_id];
+
+        if (rec.start_time < in.release_time) return result;
+        if (rec.finish_time != rec.start_time + in.duration) return result;
+        if (rec.gpu_used < in.min_gpu) return result;
+        if (rec.gpu_used > srv.gpu_count) return result;
+        if (in.gpu_memory > rec.gpu_used * srv.gpu_memory) return result;
+        if (in.cpu_cores > srv.cpu_cores) return result;
+        if (in.memory > srv.memory) return result;
+
+        result.E_wait += (long long)in.weight * (rec.start_time - in.release_time);
+        H = max(H, rec.finish_time);
+        events.emplace_back(rec.start_time, "START", j.job_id);
+        events.emplace_back(rec.finish_time, "END", j.job_id);
+    }
+
+    if (H == 0) {
+        result.valid = true;
+        return result;
+    }
+
+    sort(events.begin(), events.end());
+    map<int, vector<int>> running_on_server;
+    long long E_memory_sum = 0;
+    long long current_time = get<0>(events[0]);
+    size_t idx = 0;
+
+    while (idx < events.size()) {
+        long long next_time = get<0>(events[idx]);
+        if (next_time > current_time) {
+            for (const auto& [sid, srv] : server_map) {
+                long long total_v = 0, total_c = 0, total_m = 0;
+                for (int jid : running_on_server[sid]) {
+                    const Job& in = job_map[jid];
+                    total_v += in.gpu_memory;
+                    total_c += in.cpu_cores;
+                    total_m += in.memory;
+                }
+                if (total_c > srv.cpu_cores) return result;
+                if (total_m > srv.memory) return result;
+                long long free_mem = (long long)srv.gpu_count * srv.gpu_memory - total_v;
+                if (free_mem < 0) return result;
+                E_memory_sum += free_mem * (next_time - current_time);
+            }
+        }
+        current_time = next_time;
+        while (idx < events.size() && get<0>(events[idx]) == current_time) {
+            const string& type = get<1>(events[idx]);
+            int jid = get<2>(events[idx]);
+            int sid = schedule.at(jid).server_id;
+            if (type == "START") running_on_server[sid].push_back(jid);
+            else {
+                auto& v = running_on_server[sid];
+                v.erase(remove(v.begin(), v.end(), jid), v.end());
+            }
+            ++idx;
+        }
+    }
+
+    result.E_finish = H;
+    result.E_memory = (double)E_memory_sum / H;
+    result.valid = true;
+    return result;
+}
+
 // ════════════════════════════════════════════════
 //  FinishEvent
 // ════════════════════════════════════════════════
- 
+
 bool FinishEvent::operator>(const FinishEvent& o) const {
     if (finish_time != o.finish_time) return finish_time > o.finish_time;
-    if (server_id   != o.server_id)   return server_id   > o.server_id;
+    if (server_id != o.server_id) return server_id > o.server_id;
     return job_id > o.job_id;
 }
- 
+
 // ════════════════════════════════════════════════
-//  BackfillScheduler — 构造
+//  BackfillScheduler
 // ════════════════════════════════════════════════
- 
+
+double BackfillScheduler::dynamicScore(const Job& job, long long t) {
+    return (double)job.weight * (t - job.release_time + 1) / job.duration;
+}
+
 BackfillScheduler::BackfillScheduler(vector<ServerSpec> servers, vector<Job> jobs)
-    : servers_(move(servers)), jobs_(move(jobs))
-{
-    // 服务器按 id 排序
+    : servers_(move(servers)) {
     sort(servers_.begin(), servers_.end(),
-         [](const ServerSpec& a, const ServerSpec& b){ return a.server_id < b.server_id; });
- 
-    // 任务排序：release_time ASC → weight DESC → duration ASC → job_id ASC
-    sort(jobs_.begin(), jobs_.end(), [](const Job& a, const Job& b){
-        if (a.release_time != b.release_time) return a.release_time < b.release_time;
-        if (a.weight       != b.weight)       return a.weight       > b.weight;
-        if (a.duration     != b.duration)     return a.duration     < b.duration;
-        return a.job_id < b.job_id;
-    });
- 
+         [](const ServerSpec& a, const ServerSpec& b) { return a.server_id < b.server_id; });
+    jobs_by_arrival_ = move(jobs);
+    sort(jobs_by_arrival_.begin(), jobs_by_arrival_.end(),
+         [](const Job& a, const Job& b) { return a.release_time < b.release_time; });
     for (const auto& s : servers_) {
         machines_.emplace_back(s);
         timelines_.emplace_back(s);
     }
-    for (int i = 0; i < (int)machines_.size(); ++i) {
+    for (int i = 0; i < (int)machines_.size(); ++i)
         machine_idx_[machines_[i].getSpec().server_id] = i;
-    }
- 
     buildFeasible();
 }
- 
+
 void BackfillScheduler::buildFeasible() {
-    for (const auto& job : jobs_) {
-        vector<pair<int,int>> entries;
+    for (const auto& job : jobs_by_arrival_) {
+        vector<pair<int, int>> entries;
         for (int i = 0; i < (int)machines_.size(); ++i) {
             int min_gpu = machines_[i].getMinRequiredGpu(job);
-            if (machines_[i].canEverRun(job, min_gpu)) {
-                entries.push_back({i, min_gpu});
-            }
+            if (machines_[i].canEverRun(job, min_gpu)) entries.push_back({i, min_gpu});
         }
         if (entries.empty()) throw runtime_error("Job cannot run on any server.");
         feasible_[job.job_id] = move(entries);
     }
 }
- 
-// ════════════════════════════════════════════════
-//  GPU 分配：在满足约束的前提下尽量多分（降低 E_memory）
-// ════════════════════════════════════════════════
- 
-int BackfillScheduler::allocGpu(const Job& job, int midx, int available_gpu) const {
-    const ServerSpec& spec = machines_[midx].getSpec();
-    int min_gpu = machines_[midx].getMinRequiredGpu(job);
-    // 最多分配到服务器上限，但不能超过 available_gpu
-    int max_gpu = min(spec.gpu_count, available_gpu);
-    // 找最大 u 满足 job.gpu_memory <= u * spec.gpu_memory（其实 min_gpu 已满足，越多越好）
-    // 直接取 max_gpu（多分配 GPU 不会违反显存约束，只会让显存更宽松）
-    return max(min_gpu, max_gpu);
+
+void BackfillScheduler::sortWaiting(long long t) {
+    sort(waiting_.begin(), waiting_.end(), [&](const Job& a, const Job& b) {
+        double sa = dynamicScore(a, t), sb = dynamicScore(b, t);
+        if (sa != sb) return sa > sb;
+        return a.job_id < b.job_id;
+    });
 }
- 
-// ════════════════════════════════════════════════
-//  tryStartNow：Best-Fit 选服务器，立即启动
-// ════════════════════════════════════════════════
- 
+
+void BackfillScheduler::removeFromWaiting(int job_id) {
+    waiting_.erase(remove_if(waiting_.begin(), waiting_.end(),
+                             [job_id](const Job& j) { return j.job_id == job_id; }),
+                   waiting_.end());
+}
+
 bool BackfillScheduler::tryStartNow(const Job& job, long long t,
-                                     ScheduleRecord& record, FinishEvent& event) {
-    const auto& entries = feasible_.at(job.job_id);
- 
-    int best_midx   = -1;
-    int best_gpu    = 0;
-    int best_remain = INT_MAX; // 剩余 GPU 越少越好（Best-Fit）
- 
-    for (auto& [midx, min_gpu] : entries) {
-        MachineState& m = machines_[midx];
-        if (!m.canStart(job, min_gpu)) continue;
- 
-        int avail  = m.getRemainingGpu();
-        int actual = allocGpu(job, midx, avail);
-        // 再次确认（allocGpu 可能比 min_gpu 大，需重新检查）
-        if (!m.canStart(job, actual)) {
-            // actual > avail 不可能，但 actual 可能因为显存/cpu/mem 还是不行
-            // 退回 min_gpu
-            actual = min_gpu;
-            if (!m.canStart(job, actual)) continue;
-        }
- 
-        int remain = avail - actual;
-        if (remain < best_remain) {
+                                    ScheduleRecord& record, FinishEvent& event) {
+    int best_midx = -1, best_gpu = 0;
+    long long best_finish = LLONG_MAX;
+    int best_remain = INT_MAX;
+
+    auto fit = feasible_.find(job.job_id);
+    if (fit == feasible_.end()) {
+        throw std::runtime_error("tryStartNow: no feasible entries for job " + std::to_string(job.job_id));
+    }
+    for (const auto& [midx, min_gpu] : fit->second) {
+        if (!machines_[midx].canStart(job, min_gpu)) continue;
+        long long finish = t + job.duration;
+        int remain = machines_[midx].getRemainingGpu() - min_gpu;
+        if (finish < best_finish || (finish == best_finish && remain < best_remain)) {
+            best_finish = finish;
             best_remain = remain;
-            best_midx   = midx;
-            best_gpu    = actual;
+            best_midx = midx;
+            best_gpu = min_gpu;
         }
     }
- 
     if (best_midx == -1) return false;
- 
+
     auto [rec, rj] = machines_[best_midx].startJob(job, t, best_gpu);
-    // 时间线也预留
     timelines_[best_midx].reserve(t, job.duration, best_gpu, job.cpu_cores, job.memory);
- 
     record = rec;
-    event  = FinishEvent{ rj.finish_time, rj.server_id, rj.job_id, rj };
+    event = FinishEvent{rj.finish_time, rj.server_id, rj.job_id, rj};
     return true;
 }
- 
-// ════════════════════════════════════════════════
-//  computeShadow：为任务算最早可开始时间（shadow time）
-// ════════════════════════════════════════════════
- 
+
 BackfillScheduler::Reservation
 BackfillScheduler::computeShadow(const Job& job, long long t_now) const {
-    const auto& entries = feasible_.at(job.job_id);
- 
-    Reservation best{ LLONG_MAX, -1, 0 };
- 
-    for (auto& [midx, min_gpu] : entries) {
-        const ServerTimeline& tl = timelines_[midx];
-        // 在该服务器上找最早开始时间
-        long long earliest = tl.findEarliestStart(t_now, job.duration,
-                                                    min_gpu, job.cpu_cores, job.memory);
-        if (earliest < best.time) {
-            best.time = earliest;
-            best.midx = midx;
-            best.gpu  = min_gpu;
+    Reservation best;
+    long long earliest = max(t_now, (long long)job.release_time);
+    auto fit = feasible_.find(job.job_id);
+    if (fit == feasible_.end()) {
+        return best;
+    }
+    for (const auto& [midx, min_gpu] : fit->second) {
+        long long est = timelines_[midx].findEarliestStart(
+            earliest, job.duration, min_gpu, job.cpu_cores, job.memory);
+        if (est < best.time) best = {est, midx, min_gpu};
+        else if (est == best.time && est != LLONG_MAX) {
+            int remain = timelines_[midx].getSpec().gpu_count - min_gpu;
+            int best_remain = timelines_[best.midx].getSpec().gpu_count - best.gpu;
+            if (remain < best_remain) best = {est, midx, min_gpu};
         }
     }
     return best;
 }
- 
-// ════════════════════════════════════════════════
-//  canBackfill / doBackfill
-// ════════════════════════════════════════════════
- 
-bool BackfillScheduler::canBackfill(const Job& candidate, long long t_now,
-                                     long long shadow_time) const {
-    // 条件：candidate 能在 shadow_time 之前完成（不推迟队首任务），且当前可以立即启动
-    long long finish = t_now + candidate.duration;
-    if (finish > shadow_time) return false;
- 
-    // 检查是否有服务器当前资源足够
-    const auto& entries = feasible_.at(candidate.job_id);
-    for (auto& [midx, min_gpu] : entries) {
+
+bool BackfillScheduler::canBackfill(const Job& candidate, long long t_now, long long shadow_time) const {
+    if (t_now + candidate.duration > shadow_time) return false;
+    auto fit = feasible_.find(candidate.job_id);
+    if (fit == feasible_.end()) return false;
+    for (const auto& [midx, min_gpu] : fit->second) {
         if (machines_[midx].canStart(candidate, min_gpu)) return true;
     }
     return false;
 }
- 
-bool BackfillScheduler::doBackfill(const Job& job, long long t_now,
-                                    ScheduleRecord& record, FinishEvent& event) {
-    return tryStartNow(job, t_now, record, event);
+
+void BackfillScheduler::tryStartAllPossible(
+    long long t, unordered_map<int, ScheduleRecord>& records,
+    priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>>& heap) {
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        sortWaiting(t);
+        vector<Job> still;
+        for (const Job& job : waiting_) {
+            ScheduleRecord rec;
+            FinishEvent ev;
+            if (tryStartNow(job, t, rec, ev)) {
+                records[job.job_id] = rec;
+                heap.push(ev);
+                progress = true;
+            } else still.push_back(job);
+        }
+        waiting_ = move(still);
+    }
 }
- 
-// ════════════════════════════════════════════════
-//  nextEventTime
-// ════════════════════════════════════════════════
- 
+
+void BackfillScheduler::tryBackfill(
+    long long t, unordered_map<int, ScheduleRecord>& records,
+    priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>>& heap) {
+    bool outer = true;
+    while (outer && !waiting_.empty()) {
+        outer = false;
+        sortWaiting(t);
+        const Job& head = waiting_.front();
+        Reservation shadow_before = computeShadow(head, t);
+        if (shadow_before.time == LLONG_MAX) break;
+
+        for (size_t i = 1; i < waiting_.size(); ++i) {
+            const Job& cand = waiting_[i];
+            if (!canBackfill(cand, t, shadow_before.time)) continue;
+
+            ScheduleRecord rec;
+            FinishEvent ev;
+            if (!tryStartNow(cand, t, rec, ev)) continue;
+
+            Reservation shadow_after = computeShadow(head, t);
+            if (shadow_after.time > shadow_before.time) {
+                auto it = machine_idx_.find(ev.server_id);
+                if (it == machine_idx_.end()) {
+                    continue;
+                }
+                int midx = it->second;
+                machines_[midx].releaseJob(ev.running_job);
+                timelines_[midx].unreserve(t, cand.duration, rec.gpu_used,
+                                            cand.cpu_cores, cand.memory);
+                continue;
+            }
+
+            records[cand.job_id] = rec;
+            heap.push(ev);
+            removeFromWaiting(cand.job_id);
+            outer = true;
+            break;
+        }
+    }
+}
+
 long long BackfillScheduler::nextEventTime(
-    long long current_time,
-    int next_arrival_idx,
-    const priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>>& heap) const
-{
+    long long current_time, int next_arrival_idx,
+    const priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>>& heap) const {
     long long next = LLONG_MAX;
-    if (next_arrival_idx < (int)jobs_.size())
-        next = min(next, (long long)jobs_[next_arrival_idx].release_time);
-    if (!heap.empty())
-        next = min(next, heap.top().finish_time);
-    if (next == LLONG_MAX || next <= current_time)
-        throw runtime_error("No future event.");
+    if (next_arrival_idx < (int)jobs_by_arrival_.size())
+        next = min(next, (long long)jobs_by_arrival_[next_arrival_idx].release_time);
+    if (!heap.empty()) next = min(next, heap.top().finish_time);
+    if (next == LLONG_MAX || next <= current_time) throw runtime_error("No future event.");
     return next;
 }
- 
-// ════════════════════════════════════════════════
-//  schedule()：主循环
-// ════════════════════════════════════════════════
- 
-vector<ScheduleRecord> BackfillScheduler::schedule() {
-    if (jobs_.empty()) return {};
- 
+
+unordered_map<int, ScheduleRecord> BackfillScheduler::schedule() {
     unordered_map<int, ScheduleRecord> records;
-    records.reserve(jobs_.size());
- 
-    priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>> running_heap;
- 
-    long long current_time  = jobs_.front().release_time;
-    int       next_arr_idx  = 0; // jobs_ 中下一个未到达任务的下标
- 
-    while ((int)records.size() < (int)jobs_.size()) {
- 
-        // ── 1. 释放已完成任务 ──────────────────────
-        while (!running_heap.empty() && running_heap.top().finish_time <= current_time) {
-            FinishEvent ev = running_heap.top(); running_heap.pop();
-            int midx = machine_idx_.at(ev.server_id);
-            machines_[midx].releaseJob(ev.running_job);
-            // 注意：时间线的资源归还已通过差分自动处理，无需额外操作
-        }
- 
-        // ── 2. 将已到达的任务加入等待列表 ──────────
-        while (next_arr_idx < (int)jobs_.size() &&
-               jobs_[next_arr_idx].release_time <= current_time) {
-            waiting_.push_back(jobs_[next_arr_idx]);
-            ++next_arr_idx;
-        }
- 
-        // ── 3. 按优先级顺序尝试启动等待任务 ─────────
-        //  3a. 先扫描一遍，尝试直接启动所有能启动的任务
-        {
-            vector<Job> still_waiting;
-            for (const Job& job : waiting_) {
-                ScheduleRecord rec;
-                FinishEvent    ev;
-                if (tryStartNow(job, current_time, rec, ev)) {
-                    records[job.job_id] = rec;
-                    running_heap.push(ev);
-                } else {
-                    still_waiting.push_back(job);
-                }
+    if (jobs_by_arrival_.empty()) return records;
+
+    priority_queue<FinishEvent, vector<FinishEvent>, greater<FinishEvent>> heap;
+    long long current_time = jobs_by_arrival_.front().release_time;
+    int next_arr = 0;
+
+    while ((int)records.size() < (int)jobs_by_arrival_.size()) {
+        while (!heap.empty() && heap.top().finish_time <= current_time) {
+            FinishEvent ev = heap.top(); heap.pop();
+            auto it = machine_idx_.find(ev.server_id);
+            if (it == machine_idx_.end()) {
+                throw std::runtime_error("BackfillScheduler::schedule: unknown server_id " + std::to_string(ev.server_id));
             }
-            waiting_ = move(still_waiting);
+            machines_[it->second].releaseJob(ev.running_job);
         }
- 
-        if ((int)records.size() == (int)jobs_.size()) break;
- 
-        // ── 3b. 对 waiting_ 中优先级最高的阻塞任务做 Backfilling ──
-        if (!waiting_.empty()) {
-            // 队首是优先级最高的阻塞任务（waiting_ 已按优先级排序）
-            const Job& head = waiting_.front();
-            Reservation shadow = computeShadow(head, current_time);
- 
-            // 尝试对队首之后的任务做回填（跳过队首本身）
-            vector<Job> still_waiting2;
-            still_waiting2.push_back(head); // 队首先保留
-            for (int i = 1; i < (int)waiting_.size(); ++i) {
-                const Job& candidate = waiting_[i];
-                ScheduleRecord rec;
-                FinishEvent    ev;
-                if (shadow.time != LLONG_MAX &&
-                    canBackfill(candidate, current_time, shadow.time) &&
-                    doBackfill(candidate, current_time, rec, ev)) {
-                    records[candidate.job_id] = rec;
-                    running_heap.push(ev);
-                } else {
-                    still_waiting2.push_back(candidate);
-                }
-            }
-            waiting_ = move(still_waiting2);
-        }
- 
-        if ((int)records.size() == (int)jobs_.size()) break;
- 
-        // ── 4. 推进时间 ───────────────────────────
-        current_time = nextEventTime(current_time, next_arr_idx, running_heap);
+        while (next_arr < (int)jobs_by_arrival_.size() &&
+               jobs_by_arrival_[next_arr].release_time <= current_time)
+            waiting_.push_back(jobs_by_arrival_[next_arr++]);
+
+        tryStartAllPossible(current_time, records, heap);
+        if ((int)records.size() == (int)jobs_by_arrival_.size()) break;
+
+        tryBackfill(current_time, records, heap);
+        if ((int)records.size() == (int)jobs_by_arrival_.size()) break;
+
+        current_time = nextEventTime(current_time, next_arr, heap);
     }
- 
-    // 按 job_id 顺序输出
+    return records;
+}
+
+// ════════════════════════════════════════════════
+//  LNSOptimizer
+// ════════════════════════════════════════════════
+
+int LNSOptimizer::minRequiredGpu(int midx, const Job& job) const {
+    const ServerSpec& s = timelines_[midx].getSpec();
+    int for_mem = (job.gpu_memory + s.gpu_memory - 1) / s.gpu_memory;
+    return max(job.min_gpu, for_mem);
+}
+
+void LNSOptimizer::buildFeasible() {
+    for (const auto& job : jobs_) {
+        vector<pair<int, int>> entries;
+        for (int i = 0; i < (int)timelines_.size(); ++i) {
+            int g = minRequiredGpu(i, job);
+            const ServerSpec& s = timelines_[i].getSpec();
+            if (g <= s.gpu_count && job.gpu_memory <= g * s.gpu_memory &&
+                job.cpu_cores <= s.cpu_cores && job.memory <= s.memory)
+                entries.push_back({i, g});
+        }
+        feasible_[job.job_id] = move(entries);
+    }
+}
+
+LNSOptimizer::LNSOptimizer(vector<ServerSpec> servers, vector<Job> jobs,
+                           unordered_map<int, ScheduleRecord> initial)
+    : servers_(move(servers)), jobs_(move(jobs)), current_(move(initial)), rng_(12345) {
+    sort(servers_.begin(), servers_.end(),
+         [](const ServerSpec& a, const ServerSpec& b) { return a.server_id < b.server_id; });
+    for (const auto& s : servers_) {
+        timelines_.emplace_back(s);
+        machine_idx_[s.server_id] = (int)timelines_.size() - 1;
+    }
+    for (const auto& j : jobs_) job_map_[j.job_id] = j;
+    buildFeasible();
+    rebuildTimelines();
+    best_metrics_ = evaluateSchedule(servers_, jobs_, current_);
+}
+
+void LNSOptimizer::rebuildTimelines() {
+    for (auto& tl : timelines_) tl.clear();
+    for (const auto& [jid, rec] : current_) {
+        const Job& job = job_map_.at(jid);
+        auto it = machine_idx_.find(rec.server_id);
+        if (it == machine_idx_.end()) {
+            throw std::runtime_error("LNSOptimizer::rebuildTimelines: unknown server_id " + std::to_string(rec.server_id));
+        }
+        int midx = it->second;
+        timelines_[midx].reserve(rec.start_time, job.duration, rec.gpu_used,
+                                 job.cpu_cores, job.memory);
+    }
+}
+
+ScheduleRecord LNSOptimizer::makeRecord(const Job& job, int midx, long long t, int gpu) const {
+    return ScheduleRecord{job.job_id, timelines_[midx].getSpec().server_id, t, gpu, t + job.duration};
+}
+
+bool LNSOptimizer::acceptIfBetter() {
+    ScheduleMetrics m = evaluateSchedule(servers_, jobs_, current_);
+    if (!m.valid) return false;
+    if (m.combinedScore() < best_metrics_.combinedScore()) {
+        best_metrics_ = m;
+        return true;
+    }
+    return false;
+}
+
+bool LNSOptimizer::tryReassign(int job_id) {
+    if (!current_.count(job_id)) return false;
+    ScheduleRecord old = current_.at(job_id);
+    const Job& job = job_map_.at(job_id);
+    current_.erase(job_id);
+    rebuildTimelines();
+
+    ScheduleRecord best_rec = old;
+    double best_score = best_metrics_.combinedScore();
+
+    auto fit = feasible_.find(job_id);
+    if (fit == feasible_.end()) {
+        current_[job_id] = old;
+        rebuildTimelines();
+        return false;
+    }
+    for (const auto& [midx, min_gpu] : fit->second) {
+        long long est = timelines_[midx].findEarliestStart(
+            max((long long)job.release_time, 0LL), job.duration,
+            min_gpu, job.cpu_cores, job.memory);
+        if (est == LLONG_MAX) continue;
+
+        ScheduleRecord cand = makeRecord(job, midx, est, min_gpu);
+        current_[job_id] = cand;
+        ScheduleMetrics m = evaluateSchedule(servers_, jobs_, current_);
+        if (m.valid && m.combinedScore() < best_score) {
+            best_score = m.combinedScore();
+            best_rec = cand;
+        }
+        current_.erase(job_id);
+    }
+
+    current_[job_id] = best_rec;
+    rebuildTimelines();
+    return acceptIfBetter();
+}
+
+bool LNSOptimizer::tryShiftStart(int job_id) {
+    if (!current_.count(job_id)) return false;
+    ScheduleRecord old = current_.at(job_id);
+    const Job& job = job_map_.at(job_id);
+    auto it = machine_idx_.find(old.server_id);
+    if (it == machine_idx_.end()) {
+        throw std::runtime_error("LNSOptimizer::tryShiftStart: unknown server_id " + std::to_string(old.server_id));
+    }
+    int midx = it->second;
+    int gpu = old.gpu_used;
+
+    current_.erase(job_id);
+    rebuildTimelines();
+
+    ScheduleRecord best_rec = old;
+    double best_score = best_metrics_.combinedScore();
+
+    vector<long long> candidates;
+    long long est = timelines_[midx].findEarliestStart(
+        job.release_time, job.duration, gpu, job.cpu_cores, job.memory);
+    if (est != LLONG_MAX) candidates.push_back(est);
+    for (long long dt : {0LL, 1LL, 2LL, 5LL, 10LL, 20LL, 50LL, 100LL}) {
+        long long t = old.start_time - dt;
+        if (t >= job.release_time) candidates.push_back(t);
+        candidates.push_back(old.start_time + dt);
+    }
+    sort(candidates.begin(), candidates.end());
+    candidates.erase(unique(candidates.begin(), candidates.end()), candidates.end());
+
+    for (long long t : candidates) {
+        ResourceSnapshot avail = timelines_[midx].queryMin(t, job.duration);
+        if (avail.gpu < gpu || avail.cpu < job.cpu_cores || avail.memory < job.memory) continue;
+
+        ScheduleRecord cand = makeRecord(job, midx, t, gpu);
+        current_[job_id] = cand;
+        ScheduleMetrics m = evaluateSchedule(servers_, jobs_, current_);
+        if (m.valid && m.combinedScore() < best_score) {
+            best_score = m.combinedScore();
+            best_rec = cand;
+        }
+        current_.erase(job_id);
+    }
+
+    current_[job_id] = best_rec;
+    rebuildTimelines();
+    return acceptIfBetter();
+}
+
+bool LNSOptimizer::destroyRepair(int k) {
+    vector<int> ids;
+    for (const auto& [id, _] : current_) ids.push_back(id);
+    if (ids.empty()) return false;
+
+    // 保存旧记录以便失败时恢复
+    vector<pair<int, ScheduleRecord>> saved;
+    shuffle(ids.begin(), ids.end(), rng_);
+    k = min(k, (int)ids.size());
+    for (int i = 0; i < k; ++i) {
+        int id = ids[i];
+        if (current_.count(id)) {
+            saved.emplace_back(id, current_.at(id));
+            current_.erase(id);
+        }
+    }
+
+    rebuildTimelines();
+
+    // 按权重和时长排序，优先恢复高权重短任务（通过 job_map_ 获取属性）
+    sort(saved.begin(), saved.end(), [this](const auto& a, const auto& b) {
+        const Job& ja = job_map_.at(a.first);
+        const Job& jb = job_map_.at(b.first);
+        if (ja.weight != jb.weight) return ja.weight > jb.weight;
+        return ja.duration < jb.duration;
+    });
+
+    // 尝试重新插入所有被移除的任务
+    bool all_restored = true;
+    for (auto& [job_id, old_rec] : saved) {
+        const Job& job = job_map_.at(job_id);
+        ScheduleRecord best_rec;
+        double best_score = 1e100;
+        bool found = false;
+
+        auto fit = feasible_.find(job_id);
+        if (fit == feasible_.end()) {
+            // 无法找到可行机器，恢复旧记录
+            current_[job_id] = old_rec;
+            continue;
+        }
+        for (const auto& [midx, min_gpu] : fit->second) {
+            long long est = timelines_[midx].findEarliestStart(
+                job.release_time, job.duration, min_gpu, job.cpu_cores, job.memory);
+            if (est == LLONG_MAX) continue;
+
+            ScheduleRecord cand = makeRecord(job, midx, est, min_gpu);
+            current_[job_id] = cand;
+            ScheduleMetrics m = evaluateSchedule(servers_, jobs_, current_);
+            if (m.valid && m.combinedScore() < best_score) {
+                best_score = m.combinedScore();
+                best_rec = cand;
+                found = true;
+            }
+            current_.erase(job_id);
+        }
+
+        if (found) {
+            current_[job_id] = best_rec;
+            rebuildTimelines();
+        } else {
+            // 找不到合适位置，恢复旧记录
+            current_[job_id] = old_rec;
+            all_restored = false;
+        }
+    }
+
+    rebuildTimelines();
+    // 如果所有任务都成功重新插入，则接受改善
+    if (all_restored) {
+        return acceptIfBetter();
+    } else {
+        // 部分失败，但已经恢复了所有记录，返回 false（无改善）
+        return false;
+    }
+}
+
+vector<ScheduleRecord> LNSOptimizer::optimize(double time_limit_sec) {
+    auto start = steady_clock::now();
+    int iter = 0;
+
+    while (duration<double>(steady_clock::now() - start).count() < time_limit_sec) {
+        int op = iter % 3;
+        int jid = 1 + (rng_() % (int)jobs_.size());
+        bool improved = false;
+
+        if (op == 0) improved = tryReassign(jid);
+        else if (op == 1) improved = tryShiftStart(jid);
+        else improved = destroyRepair(2 + rng_() % 3);
+
+        if (!improved) rebuildTimelines();
+        ++iter;
+    }
+
     vector<ScheduleRecord> result;
-    result.reserve(jobs_.size());
     for (int id = 1; id <= (int)jobs_.size(); ++id) {
-        result.push_back(records.at(id));
+        auto it = current_.find(id);
+        if (it == current_.end()) {
+            throw std::runtime_error("LNSOptimizer::optimize: missing job " + std::to_string(id));
+        }
+        result.push_back(it->second);
     }
     return result;
 }
